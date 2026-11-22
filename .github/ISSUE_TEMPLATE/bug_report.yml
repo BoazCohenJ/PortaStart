@@ -1,0 +1,65 @@
+name: Bug report
+description: "A shortcut is missing, wrong, or PortaStart misbehaves"
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for taking the time. Even a short report helps, and nothing here is too small.
+  - type: textarea
+    id: what
+    attributes:
+      label: "What happened?"
+      description: "What did you do, what did you expect, and what happened instead?"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: "Steps to reproduce"
+      placeholder: |
+        1. winget install <package id>
+        2. Wait a few seconds
+        3. No shortcut in Start
+  - type: input
+    id: version
+    attributes:
+      label: "PortaStart version"
+      description: "The release you downloaded"
+      placeholder: "1.0.3"
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: "Windows version"
+      description: "Press Win+R, type `winver`"
+      placeholder: "Windows 11 24H2 (build 26100)"
+  - type: input
+    id: winget
+    attributes:
+      label: "winget version"
+      description: "Output of `winget --version`"
+      placeholder: "v1.12.350"
+  - type: input
+    id: package
+    attributes:
+      label: "Package id(s) involved"
+      description: "As `winget list` shows them"
+      placeholder: "Microsoft.Sysinternals.ProcessExplorer"
+  - type: textarea
+    id: output-of-portastart-list
+    attributes:
+      label: "Output of `PortaStart list`"
+      description: "Trim it to the packages involved if it's long"
+      render: text
+  - type: textarea
+    id: self-test-output
+    attributes:
+      label: "Self-test output"
+      description: "Output of `PortaStart self-test`"
+      render: text
+  - type: textarea
+    id: extra
+    attributes:
+      label: "Anything else"
+      description: "Was the package installed with `--scope machine`? Anything else that makes shortcuts (Winhance, Scoop)?"
