@@ -19,8 +19,7 @@ internal sealed class Config
     {
         var c = new Config();
         path ??= FilePath;
-        if (!File.Exists(path)) return c;
-        foreach (var raw in File.ReadAllLines(path))
+        foreach (var raw in SafeFile.ReadLines(path))
         {
             var line = raw.Trim();
             if (line.Length == 0 || line.StartsWith("#") || line.StartsWith(";")) continue;
@@ -36,8 +35,6 @@ internal sealed class Config
 
     public void Save(string path = null)
     {
-        path ??= FilePath;
-        Directory.CreateDirectory(Path.GetDirectoryName(path));
         var sb = new StringBuilder();
         sb.AppendLine("# PortaStart settings. Edit by hand or with: PortaStart exclude|include|console|folder");
         sb.AppendLine("# folder  = subfolder of Start menu Programs for the shortcuts (empty = top level)");
@@ -46,7 +43,7 @@ internal sealed class Config
         sb.AppendLine("folder = " + Folder);
         foreach (var e in Exclude.OrderBy(x => x)) sb.AppendLine("exclude = " + e);
         foreach (var e in Console.OrderBy(x => x)) sb.AppendLine("console = " + e);
-        File.WriteAllText(path, sb.ToString());
+        SafeFile.Write(path ?? FilePath, sb.ToString());
     }
 
     public string StartDir => Folder.Length == 0 ? Paths.UserPrograms : Path.Combine(Paths.UserPrograms, Folder);
@@ -60,11 +57,11 @@ internal static class State
     {
         path ??= FilePath;
         var list = new List<Owned>();
-        if (!File.Exists(path)) return list;
-        foreach (var line in Retry(() => File.ReadAllLines(path)))
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var line in SafeFile.ReadLines(path))
         {
             var f = line.Split('\t');
-            if (f.Length < 4 || line.StartsWith("#")) continue;
+            if (f.Length < 4 || line.StartsWith("#") || !seen.Add(f[0])) continue;
             list.Add(new Owned { LnkPath = f[0], PackageKey = f[1], ExePath = f[2], Dismissed = f[3] == "dismissed" });
         }
         return list;
@@ -72,27 +69,9 @@ internal static class State
 
     public static void Save(IEnumerable<Owned> owned, string path = null)
     {
-        path ??= FilePath;
-        Directory.CreateDirectory(Path.GetDirectoryName(path));
         var sb = new StringBuilder("# Shortcuts PortaStart made. Only these are ever changed or removed.\n");
         foreach (var o in owned) sb.Append($"{o.LnkPath}\t{o.PackageKey}\t{o.ExePath}\t{(o.Dismissed ? "dismissed" : "active")}\n");
-        string tmp = path + "." + System.Diagnostics.Process.GetCurrentProcess().Id + ".tmp";
-        Retry(() =>
-        {
-            File.WriteAllText(tmp, sb.ToString());
-            if (File.Exists(path)) File.Replace(tmp, path, null); else File.Move(tmp, path);
-            return 0;
-        });
-    }
-
-    /// <summary>The watcher and a command run by hand can touch the file at the same moment; the window is milliseconds.</summary>
-    private static T Retry<T>(Func<T> f)
-    {
-        for (int i = 0; ; i++)
-        {
-            try { return f(); }
-            catch (Exception e) when ((e is IOException || e is UnauthorizedAccessException) && i < 20) { Thread.Sleep(50); }
-        }
+        SafeFile.Write(path ?? FilePath, sb.ToString());
     }
 }
 
@@ -102,6 +81,8 @@ internal sealed class SyncResult
     public List<Wanted> Wanted = new();
     public List<PlanAction> Actions = new();
     public List<string> Errors = new();
+    /// <summary>Installed packages whose files couldn't be read this time; worth another look soon.</summary>
+    public List<string> Held = new();
     public int Changes => Actions.Count(a => a.Kind is ActionKind.Create or ActionKind.Update or ActionKind.Delete);
 }
 
@@ -110,13 +91,17 @@ internal static class Syncer
     private const string MutexName = @"Local\PortaStart-sync-7c41";
 
     /// <param name="onlyKeys">Limit to these package keys (the self-test uses this so it never touches real apps).</param>
-    public static SyncResult Run(bool dryRun, ICollection<string> onlyKeys = null)
+    public static SyncResult Run(bool dryRun, ICollection<string> onlyKeys = null) => Locked(() => RunLocked(dryRun, onlyKeys));
+
+    /// <summary>Runs with no other copy syncing or changing settings at the same time. Can be nested.</summary>
+    public static T Locked<T>(Func<T> f)
     {
-        using var mutex = new Mutex(false, MutexName);
+        using var mutex = Named.Mutex(MutexName, false, out _);
         bool got;
         try { got = mutex.WaitOne(TimeSpan.FromSeconds(30)); } catch (AbandonedMutexException) { got = true; }
-        try { return RunLocked(dryRun, onlyKeys); }
-        finally { if (got) mutex.ReleaseMutex(); }
+        if (!got) throw new TimeoutException("another copy of PortaStart is still busy, try again in a moment");
+        try { return f(); }
+        finally { mutex.ReleaseMutex(); }
     }
 
     private static SyncResult RunLocked(bool dryRun, ICollection<string> onlyKeys)
@@ -127,16 +112,21 @@ internal static class Syncer
         bool InScope(string key) => onlyKeys == null || onlyKeys.Contains(key);
         var owned = allOwned.Where(o => InScope(o.PackageKey)).ToList();
 
-        r.Packages = WingetRegistry.Read().Where(p => InScope(p.Key)).ToList();
+        r.Packages = WingetRegistry.Read(out var unread, out bool incomplete).Where(p => InScope(p.Key)).ToList();
+        var held = new HashSet<string>(unread.Where(InScope), StringComparer.OrdinalIgnoreCase);
         foreach (var p in r.Packages)
         {
             if (cfg.Exclude.Contains(p.PackageId) || cfg.Exclude.Contains(p.Key)) continue;
             bool console = cfg.Console.Contains(p.PackageId) || cfg.Console.Contains(p.Key);
-            r.Wanted.AddRange(Selector.Choose(p, WingetRegistry.Files(p), console, Paths.OsMachine));
+            var files = WingetRegistry.Files(p, out bool complete);
+            if (!complete) held.Add(p.Key);
+            r.Wanted.AddRange(Selector.Choose(p, files, console, Paths.OsMachine));
         }
 
         var world = new RealWorld(allOwned.Select(o => o.LnkPath));
-        r.Actions = Planner.Plan(r.Wanted, owned, cfg.StartDir, world);
+        var found = new HashSet<string>(r.Packages.Select(p => p.Key), StringComparer.OrdinalIgnoreCase);
+        r.Actions = Planner.Plan(r.Wanted, owned, cfg.StartDir, world, key => held.Contains(key) || (incomplete && !found.Contains(key)));
+        r.Held = held.ToList();
         if (dryRun) return r;
 
         var done = new List<PlanAction>();
@@ -180,19 +170,20 @@ internal static class Syncer
     }
 
     /// <summary>Removes every shortcut PortaStart made (that still points where we left it) and forgets them.</summary>
-    public static int RemoveAll(TextWriter log)
+    public static int RemoveAll(TextWriter log) => Locked(() =>
     {
         int n = 0;
         var owned = State.Load();
+        var left = new List<Owned>();
         foreach (var o in owned)
         {
             if (o.Dismissed || !File.Exists(o.LnkPath)) continue;
             var t = Shortcut.ReadTarget(o.LnkPath);
             if (t != null && !Selector.SamePath(t, o.ExePath)) { log.WriteLine($"  kept (you changed it): {o.LnkPath}"); continue; }
             try { File.Delete(o.LnkPath); n++; log.WriteLine($"  removed {o.LnkPath}"); TryRemoveEmptyFolder(Path.GetDirectoryName(o.LnkPath)); }
-            catch (Exception ex) { log.WriteLine($"  could not remove {o.LnkPath}: {ex.Message}"); }
+            catch (Exception ex) { left.Add(o); log.WriteLine($"  could not remove {o.LnkPath}: {ex.Message}"); }
         }
-        State.Save(new List<Owned>());
+        State.Save(left);
         return n;
-    }
+    });
 }

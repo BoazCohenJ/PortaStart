@@ -25,10 +25,17 @@ internal static class Watcher
     private static readonly TimeSpan Settle = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan Safety = TimeSpan.FromMinutes(30);
 
-    public static bool IsRunning()
+    // After a sync that couldn't read something, look again sooner: nothing in the registry changes when a file is unlocked.
+    private static readonly TimeSpan FirstRetry = TimeSpan.FromMinutes(1);
+
+    public static bool IsRunning() => Named.Exists(MutexName);
+
+    /// <summary>Stops the running watcher and waits until it is gone. False when it doesn't stop.</summary>
+    public static bool Stop()
     {
-        try { using var m = Mutex.OpenExisting(MutexName); return true; }
-        catch { return false; }
+        RequestStop();
+        for (int i = 0; i < 100 && IsRunning(); i++) Thread.Sleep(100);
+        return !IsRunning();
     }
 
     public static void RequestStop()
@@ -40,16 +47,21 @@ internal static class Watcher
     /// <param name="ready">Set once the first sync is done and watching has begun.</param>
     public static int Run(Action<string> log, ICollection<string> onlyKeys = null, WaitHandle stop = null, EventWaitHandle ready = null)
     {
-        using var mutex = new Mutex(true, onlyKeys == null ? MutexName : MutexName + "-test", out bool first);
+        Mutex mutex;
+        bool first;
+        try { mutex = Named.Mutex(onlyKeys == null ? MutexName : MutexName + "-test", true, out first); }
+        catch (UnauthorizedAccessException) { log("PortaStart is already watching (as administrator)."); return 0; }
+        using var held = mutex;
         if (!first) { log("PortaStart is already watching."); return 0; }
-        using var stopEvent = new EventWaitHandle(false, EventResetMode.ManualReset, onlyKeys == null ? StopEventName : StopEventName + "-test");
+        using var stopEvent = Named.Event(onlyKeys == null ? StopEventName : StopEventName + "-test");
         var stops = stop == null ? new WaitHandle[] { stopEvent } : new WaitHandle[] { stopEvent, stop };
         bool Stopped(TimeSpan wait) => WaitHandle.WaitAny(stops, wait) != WaitHandle.WaitTimeout;
 
         var roots = Roots();
         var known = new List<PortablePackage>();
-        string last = SyncAndStamp(log, onlyKeys, "start", roots, ref known, Fingerprint(roots, known));
-        var lastSync = DateTime.UtcNow;
+        string last = SyncAndStamp(log, onlyKeys, "start", roots, ref known, Fingerprint(roots, known), out bool ok);
+        var wait = ok ? Safety : FirstRetry;
+        var sinceSync = Stopwatch.StartNew(); // not the clock, which can be set back
         ready?.Set();
 
         while (true)
@@ -57,7 +69,7 @@ internal static class Watcher
             if (Stopped(Poll)) { log("stopping"); return 0; }
             string now = Fingerprint(roots, known);
             bool changed = now != last;
-            if (!changed && DateTime.UtcNow - lastSync < Safety) continue;
+            if (!changed && sinceSync.Elapsed < wait) continue;
             if (changed)
             {
                 // winget writes several values, sometimes across keys; wait until it has been quiet for a moment.
@@ -69,8 +81,9 @@ internal static class Watcher
                     now = again;
                 }
             }
-            last = SyncAndStamp(log, onlyKeys, changed ? "change" : "periodic", roots, ref known, now);
-            lastSync = DateTime.UtcNow;
+            last = SyncAndStamp(log, onlyKeys, changed ? "change" : "periodic", roots, ref known, now, out ok);
+            wait = ok ? Safety : changed ? FirstRetry : TimeSpan.FromTicks(Math.Min(Safety.Ticks, wait.Ticks * 2));
+            sinceSync.Restart();
         }
     }
 
@@ -79,17 +92,18 @@ internal static class Watcher
     /// (<paramref name="before"/> no longer matches), returns "" so the next poll syncs again instead of missing it.
     /// </summary>
     private static string SyncAndStamp(Action<string> log, ICollection<string> onlyKeys, string why, List<Root> roots,
-                                       ref List<PortablePackage> known, string before)
+                                       ref List<PortablePackage> known, string before, out bool ok)
     {
-        var found = DoSync(log, onlyKeys, why);
+        var found = DoSync(log, onlyKeys, why, out ok) ?? known;
         bool movedDuringSync = Fingerprint(roots, known) != before;
         known = found;
         return movedDuringSync ? "" : Fingerprint(roots, known);
     }
 
-    /// <returns>The portable packages found, whose own keys are then watched for upgrades.</returns>
-    private static List<PortablePackage> DoSync(Action<string> log, ICollection<string> onlyKeys, string why)
+    /// <returns>The portable packages found, whose own keys are then watched for upgrades; null when the sync failed.</returns>
+    private static List<PortablePackage> DoSync(Action<string> log, ICollection<string> onlyKeys, string why, out bool ok)
     {
+        ok = false;
         try
         {
             var r = Syncer.Run(false, onlyKeys);
@@ -97,9 +111,10 @@ internal static class Watcher
             foreach (var a in r.Actions.Where(a => a.Kind != ActionKind.Skip || why == "start"))
                 log($"{why}: {a.Kind.ToString().ToLowerInvariant()} {a.LnkPath} ({a.Reason})");
             foreach (var e in r.Errors) log("error: " + e);
+            ok = r.Errors.Count == 0 && r.Held.Count == 0;
             return r.Packages;
         }
-        catch (Exception ex) { log("sync failed: " + ex.Message); return new List<PortablePackage>(); }
+        catch (Exception ex) { log("sync failed: " + ex.Message); return null; }
     }
 
     private sealed class Root
@@ -184,7 +199,7 @@ internal static class Watcher
                 File.Delete(path + ".old");
                 File.Move(path, path + ".old");
             }
-            File.AppendAllText(path, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {line}{Environment.NewLine}");
+            File.AppendAllText(path, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss ", System.Globalization.CultureInfo.InvariantCulture) + line + Environment.NewLine);
         }
         catch { }
     }

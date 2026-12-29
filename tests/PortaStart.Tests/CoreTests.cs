@@ -252,6 +252,51 @@ public class PlannerTests
         Assert.Empty(Planner.Apply(owned, a));
     }
 
+    [Theory]
+    [InlineData(@"C:\Start", "A 2.0")]
+    [InlineData(@"C:\Start\WinGet", "A")]
+    public void DeletedShortcutStaysAwayUnderANewNameOrFolder(string dir, string name)
+    {
+        foreach (bool noticed in new[] { true, false })
+        {
+            var owned = new[] { O("A", "k", @"C:\a.exe", dismissed: noticed) };
+            var wanted = new[] { W("k", @"C:\a-2.0.exe", name) };
+            var a = Planner.Plan(wanted, owned, dir, new FakeWorld());
+            Assert.DoesNotContain(a, x => x.Kind == ActionKind.Create);
+            var after = Planner.Apply(owned, a);
+            Assert.True(after.Single().Dismissed);
+            Assert.Empty(Planner.Plan(wanted, after, dir, new FakeWorld()));
+            Assert.Equal(ActionKind.Forget, Planner.Plan(new Wanted[0], after, dir, new FakeWorld()).Single().Kind);
+        }
+    }
+
+    [Fact]
+    public void DeletingOneOfSeveralShortcutsDoesNotHideTheOthers()
+    {
+        var owned = new[] { O("A - one", "k", @"C:\one.exe", dismissed: true) };
+        var a = Planner.Plan(new[] { W("k", @"C:\one.exe", "A 2 - one"), W("k", @"C:\two.exe", "A 2 - two") }, owned, Dir, new FakeWorld());
+        Assert.Equal(@"C:\two.exe", a.Single().ExePath);
+        Assert.Equal(ActionKind.Create, a.Single().Kind);
+    }
+
+    [Fact]
+    public void RenamedPackageStillGetsItsShortcutRenamed()
+    {
+        var w = new FakeWorld(); w.Lnks[@"C:\Start\A 1.lnk"] = @"C:\a.exe";
+        var a = Planner.Plan(new[] { W("k", @"C:\a.exe", "A 2") }, new[] { O("A 1", "k", @"C:\a.exe") }, Dir, w);
+        Assert.Equal(new[] { ActionKind.Delete, ActionKind.Create }, a.Select(x => x.Kind).ToArray());
+    }
+
+    [Fact]
+    public void ShortcutIsLeftAloneWhileThePackageCannotBeRead()
+    {
+        var w = new FakeWorld(); w.Lnks[@"C:\Start\A.lnk"] = @"C:\a.exe";
+        var owned = new[] { O("A", "k", @"C:\a.exe") };
+        Assert.Empty(Planner.Plan(new Wanted[0], owned, Dir, w, k => k == "k"));
+        Assert.Empty(Planner.Plan(new[] { W("k", @"C:\helper.exe", "A - helper") }, owned, Dir, w, k => k == "k"));
+        Assert.Equal(ActionKind.Delete, Planner.Plan(new Wanted[0], owned, Dir, w, k => k == "other").Single().Kind);
+    }
+
     [Fact]
     public void UpdatesTargetWhenProgramMoves()
     {
@@ -308,6 +353,50 @@ public class PeInfoTests
 
 public class ConfigTests
 {
+    [Fact]
+    public void LockedOrMissingProgramMakesThePackageIncomplete()
+    {
+        string exe = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "portastart-" + Guid.NewGuid() + ".exe");
+        var p = new PortablePackage { Key = "k", PackageId = "k", TargetPath = exe, InstallLocation = System.IO.Path.GetTempPath() };
+        System.IO.File.Copy(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "notepad.exe"), exe);
+        try
+        {
+            Assert.Single(WingetRegistry.Files(p, out bool complete));
+            Assert.True(complete);
+            using (new System.IO.FileStream(exe, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.None))
+            {
+                WingetRegistry.Files(p, out complete);
+                Assert.False(complete);
+            }
+        }
+        finally { System.IO.File.Delete(exe); }
+        WingetRegistry.Files(p, out bool gone);
+        Assert.False(gone);
+    }
+
+    [Fact]
+    public void DuplicateStateLinesAreTolerated()
+    {
+        string path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "portastart-dup-" + Guid.NewGuid() + ".tsv");
+        try
+        {
+            System.IO.File.WriteAllText(path, "C:\\A.lnk\tk\tC:\\a.exe\tactive\nC:\\a.lnk\tk\tC:\\a.exe\tactive\n");
+            Assert.Single(Planner.Apply(State.Load(path), new PlanAction[0]));
+        }
+        finally { System.IO.File.Delete(path); }
+    }
+
+    [Fact]
+    public void WatcherLockIsSeenWhoeverHoldsIt()
+    {
+        string name = @"Local\PortaStart-test-" + Guid.NewGuid();
+        Assert.False(Named.Exists(name));
+        var deny = new System.Security.AccessControl.MutexSecurity();
+        deny.AddAccessRule(new System.Security.AccessControl.MutexAccessRule(new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.LocalSystemSid, null),
+            System.Security.AccessControl.MutexRights.FullControl, System.Security.AccessControl.AccessControlType.Allow));
+        using (new System.Threading.Mutex(true, name, out _, deny)) Assert.True(Named.Exists(name));
+    }
+
     [Fact]
     public void RoundTrips()
     {

@@ -27,6 +27,7 @@ internal sealed class ExeInfo
 {
     public string Path;
     public Subsystem Subsystem;
+    public bool Unreadable;        // the file is there but couldn't be opened (locked, no access), so its type isn't known
     public ushort Machine;         // PE machine type: Arch.X86, Arch.X64, Arch.Arm64, or 0 when unknown
     public ExeInfo(string path, Subsystem subsystem, ushort machine = 0) { Path = path; Subsystem = subsystem; Machine = machine; }
 }
@@ -249,7 +250,9 @@ internal interface IWorld
 
 internal static class Planner
 {
-    public static List<PlanAction> Plan(IList<Wanted> wanted, IList<Owned> owned, string startDir, IWorld world)
+    /// <param name="hold">Packages that are installed but whose files can't be read right now (mid-upgrade, locked,
+    /// drive not connected). Their shortcuts are left exactly as they are.</param>
+    public static List<PlanAction> Plan(IList<Wanted> wanted, IList<Owned> owned, string startDir, IWorld world, Func<string, bool> hold = null)
     {
         var actions = new List<PlanAction>();
         var wantByLnk = new Dictionary<string, Wanted>(StringComparer.OrdinalIgnoreCase);
@@ -262,9 +265,11 @@ internal static class Planner
         }
 
         var ownedLnks = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var deletedByUser = new List<Owned>();
         foreach (var o in owned)
         {
             ownedLnks.Add(o.LnkPath);
+            if (hold != null && hold(o.PackageKey)) continue;
             if (wantByLnk.TryGetValue(o.LnkPath, out var w) && string.Equals(w.PackageKey, o.PackageKey, StringComparison.OrdinalIgnoreCase))
             {
                 if (o.Dismissed) continue;
@@ -285,6 +290,16 @@ internal static class Planner
                 continue;
             }
 
+            // The package now gets its shortcut under another name or folder (many put their version in the name).
+            // A shortcut the user deleted stays deleted then too.
+            if (wantByLnk.Values.Any(x => StandsFor(o, x, wanted)) && (o.Dismissed || !world.LnkExists(o.LnkPath)))
+            {
+                deletedByUser.Add(o);
+                if (!o.Dismissed)
+                    actions.Add(new PlanAction { Kind = ActionKind.Dismiss, LnkPath = o.LnkPath, ExePath = o.ExePath, PackageKey = o.PackageKey, Reason = "you deleted this shortcut, so it stays deleted" });
+                continue;
+            }
+
             // Package uninstalled, excluded, renamed, or its shortcut folder changed.
             if (!o.Dismissed && world.LnkExists(o.LnkPath))
             {
@@ -302,6 +317,8 @@ internal static class Planner
         {
             if (ownedLnks.Contains(kv.Key)) continue;
             var w = kv.Value;
+            if (hold != null && hold(w.PackageKey) && owned.Any(o => SameKey(o.PackageKey, w.PackageKey))) continue;
+            if (deletedByUser.Any(o => StandsFor(o, w, wanted))) continue;
             if (world.OtherShortcutTargets(w.ExePath))
                 actions.Add(new PlanAction { Kind = ActionKind.Skip, LnkPath = kv.Key, ExePath = w.ExePath, PackageKey = w.PackageKey, Reason = "already has a Start menu shortcut" });
             else if (world.LnkExists(kv.Key))
@@ -311,6 +328,13 @@ internal static class Planner
         }
         return actions;
     }
+
+    private static bool SameKey(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Same package and same program: the same exe name, or the only shortcut the package gets.</summary>
+    private static bool StandsFor(Owned o, Wanted w, IList<Wanted> wanted) =>
+        SameKey(o.PackageKey, w.PackageKey)
+        && (SameKey(Path.GetFileName(o.ExePath), Path.GetFileName(w.ExePath)) || wanted.Count(x => SameKey(x.PackageKey, w.PackageKey)) == 1);
 
     /// <summary>State after applying the actions that succeeded.</summary>
     public static List<Owned> Apply(IList<Owned> owned, IEnumerable<PlanAction> done)
@@ -351,7 +375,7 @@ internal static class PeInfo
             int n = fs.Read(buf, 0, buf.Length);
             return new ExeInfo(path, Parse(buf, n), Machine(buf, n));
         }
-        catch { return new ExeInfo(path, Subsystem.Unknown); }
+        catch { return new ExeInfo(path, Subsystem.Unknown) { Unreadable = true }; }
     }
 
     public static ushort Machine(byte[] b, int n)

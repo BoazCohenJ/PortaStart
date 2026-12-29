@@ -66,6 +66,14 @@ internal static class SelfTest
             Check(!File.Exists(cliLnk), "console tool got no shortcut");
             Check(!Directory.GetFiles(startDir, "PortaStart Self-Test Viewer*.lnk").Any(f => !Selector.SamePath(f, zipLnk)), "no shortcuts for the zip's uninstaller or helpers");
 
+            o.WriteLine("Locking the GUI app's program while its entry changes, like an upgrade in progress...");
+            using (new FileStream(guiExe, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                WriteArp(GuiKey, "PortaStart Self-Test App", guiExe, Path.GetDirectoryName(guiExe), "1.0.1");
+                Thread.Sleep(8000);
+                Check(File.Exists(guiLnk), "shortcut kept while the program can't be read");
+            }
+
             o.WriteLine("Uninstalling the GUI app...");
             DeleteArp(GuiKey);
             Directory.Delete(Path.GetDirectoryName(guiExe), true);
@@ -73,10 +81,10 @@ internal static class SelfTest
 
             o.WriteLine("Deleting the Viewer shortcut by hand, then upgrading the Viewer package...");
             File.Delete(zipLnk);
-            WriteArp(ZipKey, "PortaStart Self-Test Viewer", viewerCli, zipDir, "1.0.1"); // like a winget upgrade
+            WriteArp(ZipKey, "PortaStart Self-Test Viewer 1.0.1", viewerCli, zipDir, "1.0.1"); // like a winget upgrade, new version in the name
             bool dismissed = WaitFor(() => State.Load().Any(s => s.PackageKey == ZipKey && s.Dismissed), 15);
             Check(dismissed, "watcher noticed the change and remembered the deletion");
-            Check(!File.Exists(zipLnk), "a shortcut you delete stays deleted");
+            Check(!File.Exists(zipLnk) && Directory.GetFiles(startDir, "PortaStart Self-Test Viewer*.lnk").Length == 0, "a shortcut you delete stays deleted");
         }
         catch (Exception ex) { Check(false, "unexpected error: " + ex.Message); }
         finally
@@ -85,7 +93,7 @@ internal static class SelfTest
             watcher.Join(TimeSpan.FromSeconds(10));
             foreach (var k in keys) DeleteArp(k);
             try { Syncer.Run(false, keys); } catch { }
-            foreach (var l in new[] { guiLnk, cliLnk, zipLnk }) try { File.Delete(l); } catch { }
+            foreach (var l in new[] { guiLnk, cliLnk, zipLnk }.Concat(Directory.GetFiles(startDir, "PortaStart Self-Test *.lnk"))) try { File.Delete(l); } catch { }
             try { State.Save(State.Load().Where(s => !keys.Contains(s.PackageKey))); } catch { }
             try { Directory.Delete(root, true); } catch { }
         }

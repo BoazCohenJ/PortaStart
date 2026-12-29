@@ -57,17 +57,25 @@ internal static class Program
         Console.WriteLine();
         int rc = Sync(false);
         Console.WriteLine();
-        if (Autostart.Current() == null || !Watcher.IsRunning())
+        if (IsTempPath(Exe) && Autostart.Current() != null && Watcher.IsRunning())
+            Console.WriteLine("The background watcher is already running.");
+        else
         {
-            Autostart.Enable(Exe);
-            if (!Watcher.IsRunning()) Autostart.StartNow(Exe);
+            // Also after an upgrade or a move: sign-in must start this copy, and the old one must not keep running.
+            StartWatcher();
             Console.WriteLine("Watching for winget installs, upgrades and removals in the background (starts at sign-in, no window).");
         }
-        else Console.WriteLine("The background watcher is already running.");
         Console.WriteLine("Turn it off with: PortaStart autostart off   |   Undo everything: PortaStart remove-all");
         if (IsTempPath(Exe))
             Console.WriteLine("Note: PortaStart is running from a temporary folder. Move it somewhere permanent (or install it with winget) and run it again, so sign-in can find it.");
         return rc;
+    }
+
+    private static void StartWatcher()
+    {
+        Autostart.Enable(Exe);
+        if (Watcher.IsRunning() && !Watcher.Stop()) return; // an administrator copy that this one can't stop; it does the same job
+        Autostart.StartNow(Exe);
     }
 
     private static int Sync(bool dryRun)
@@ -79,8 +87,10 @@ internal static class Program
         Console.WriteLine($"Found {r.Packages.Count} portable package(s) from winget.");
         foreach (var a in shown)
             Console.WriteLine($"  {verb(a.Kind),-13} {System.IO.Path.GetFileNameWithoutExtension(a.LnkPath)}  ({a.Reason})");
+        foreach (var k in r.Held)
+            Console.WriteLine($"  {"left as is",-13} {k}  (its files are missing or in use)");
         foreach (var e in r.Errors) Console.WriteLine("  error: " + e);
-        if (r.Changes == 0 && r.Errors.Count == 0) Console.WriteLine("  Start menu is up to date.");
+        if (r.Changes == 0 && r.Errors.Count == 0 && r.Held.Count == 0) Console.WriteLine("  Start menu is up to date.");
         return r.Errors.Count == 0 ? 0 : 1;
     }
 
@@ -96,10 +106,10 @@ internal static class Program
         foreach (var p in pkgs)
         {
             var files = WingetRegistry.Files(p);
-            bool console = cfg.Console.Contains(p.PackageId);
+            bool console = cfg.Console.Contains(p.PackageId) || cfg.Console.Contains(p.Key);
             var chosen = Selector.Choose(p, files, console, Paths.OsMachine);
             string status;
-            if (cfg.Exclude.Contains(p.PackageId)) status = "excluded";
+            if (cfg.Exclude.Contains(p.PackageId) || cfg.Exclude.Contains(p.Key)) status = "excluded";
             else if (chosen.Count == 0)
                 status = files.Count == 0 ? "no program found" : files.All(f => f.Subsystem == Subsystem.Console) ? "console tool, no shortcut (opt in: PortaStart console " + p.PackageId + ")" : "no suitable program";
             else status = string.Join("; ", chosen.Select(c =>
@@ -119,8 +129,7 @@ internal static class Program
         switch ((arg ?? "status").Trim().ToLowerInvariant())
         {
             case "on":
-                Autostart.Enable(Exe);
-                if (!Watcher.IsRunning()) Autostart.StartNow(Exe);
+                StartWatcher();
                 return Print("Background watcher on: starts at sign-in, running now.");
             case "off":
                 Autostart.Disable();
@@ -135,6 +144,12 @@ internal static class Program
     {
         if (string.IsNullOrWhiteSpace(id)) return Print($"Usage: PortaStart {cmd} <PackageId>   (see ids with: PortaStart list)", 2);
         id = id.Trim();
+        Syncer.Locked(() => { ChangeRule(cmd, id); return 0; });
+        return Sync(false);
+    }
+
+    private static void ChangeRule(string cmd, string id)
+    {
         var cfg = Config.Load();
         switch (cmd)
         {
@@ -149,7 +164,6 @@ internal static class Program
             case "noconsole": cfg.Console.Remove(id); break;
         }
         cfg.Save();
-        return Sync(false);
     }
 
     private static int Folder(string name)
@@ -166,7 +180,7 @@ internal static class Program
     private static int RemoveAll()
     {
         Autostart.Disable();
-        Watcher.RequestStop();
+        Watcher.Stop(); // a sync still going on would put shortcuts back
         int n = Syncer.RemoveAll(Console.Out);
         return Print($"Removed {n} shortcut(s) and turned off the background watcher. Settings remain in {Paths.DataDir}.");
     }

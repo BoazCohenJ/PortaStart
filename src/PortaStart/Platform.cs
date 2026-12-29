@@ -14,9 +14,16 @@ internal static class WingetRegistry
 {
     public const string UninstallPath = @"Software\Microsoft\Windows\CurrentVersion\Uninstall";
 
-    public static List<PortablePackage> Read()
+    public static List<PortablePackage> Read() => Read(out _, out _);
+
+    /// <param name="unread">Entries that exist but couldn't be read.</param>
+    /// <param name="incomplete">A whole Uninstall key couldn't be read, so a missing package may still be installed.</param>
+    public static List<PortablePackage> Read(out List<string> unread, out bool incomplete)
     {
         var list = new List<PortablePackage>();
+        var bad = unread = new List<string>();
+        bool failed = false;
+        void ReadHive(List<PortablePackage> l, RegistryHive h, RegistryView v, bool m) => failed |= !TryReadHive(l, bad, h, v, m);
         ReadHive(list, RegistryHive.CurrentUser, RegistryView.Default, false);
         if (Environment.Is64BitOperatingSystem)
         {
@@ -24,17 +31,18 @@ internal static class WingetRegistry
             ReadHive(list, RegistryHive.LocalMachine, RegistryView.Registry32, true);
         }
         else ReadHive(list, RegistryHive.LocalMachine, RegistryView.Default, true);
+        incomplete = failed;
         // Same key under both machine views is the same package.
         return list.GroupBy(p => (p.MachineScope ? "m|" : "u|") + p.Key, StringComparer.OrdinalIgnoreCase).Select(g => g.First()).ToList();
     }
 
-    private static void ReadHive(List<PortablePackage> list, RegistryHive hive, RegistryView view, bool machine)
+    private static bool TryReadHive(List<PortablePackage> list, List<string> unread, RegistryHive hive, RegistryView view, bool machine)
     {
         try
         {
             using var root = RegistryKey.OpenBaseKey(hive, view);
             using var un = root.OpenSubKey(UninstallPath);
-            if (un == null) return;
+            if (un == null) return true;
             foreach (var name in un.GetSubKeyNames())
             {
                 try
@@ -56,20 +64,29 @@ internal static class WingetRegistry
                     p.IsArchive = !string.IsNullOrEmpty(loc) && (File.Exists(Path.Combine(loc, name + ".db")) || string.IsNullOrEmpty(p.TargetPath));
                     list.Add(p);
                 }
-                catch { /* one unreadable key shouldn't hide the rest */ }
+                catch { unread.Add(name); /* one unreadable key shouldn't hide the rest */ }
             }
+            return true;
         }
-        catch { }
+        catch { return false; }
     }
 
     private static string Expand(string s) => string.IsNullOrEmpty(s) ? s : Environment.ExpandEnvironmentVariables(s.Trim().Trim('"'));
 
     /// <summary>Executables winget put in the package folder: the target, plus (for zips) the folder and one level below.</summary>
-    public static List<ExeInfo> Files(PortablePackage p)
+    public static List<ExeInfo> Files(PortablePackage p) => Files(p, out _);
+
+    /// <param name="complete">False when files that should be there are missing or can't be read right now.</param>
+    public static List<ExeInfo> Files(PortablePackage p, out bool complete)
     {
         var paths = new List<string>();
-        if (!string.IsNullOrEmpty(p.TargetPath) && File.Exists(p.TargetPath)) paths.Add(p.TargetPath);
-        if (p.IsArchive && Directory.Exists(p.InstallLocation))
+        complete = true;
+        if (!string.IsNullOrEmpty(p.TargetPath))
+        {
+            if (File.Exists(p.TargetPath)) paths.Add(p.TargetPath); else complete = false;
+        }
+        if (p.IsArchive && !Directory.Exists(p.InstallLocation)) complete = false;
+        else if (p.IsArchive)
         {
             try
             {
@@ -77,9 +94,11 @@ internal static class WingetRegistry
                 foreach (var d in Directory.GetDirectories(p.InstallLocation))
                     paths.AddRange(Directory.GetFiles(d, "*.exe"));
             }
-            catch { }
+            catch { complete = false; }
         }
-        return paths.Distinct(StringComparer.OrdinalIgnoreCase).Select(PeInfo.ReadInfo).ToList();
+        var files = paths.Distinct(StringComparer.OrdinalIgnoreCase).Select(PeInfo.ReadInfo).ToList();
+        if (files.Count == 0 || files.Any(f => f.Unreadable)) complete = false;
+        return files;
     }
 }
 
